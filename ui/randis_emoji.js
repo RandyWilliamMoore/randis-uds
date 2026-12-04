@@ -195,8 +195,9 @@
     list.forEach(x => scan(x));
   }
   function observe(rootEl) {
-    rootEl = rootEl || document.body; scan(rootEl); let q = [], pend = false;
-    const mo = new MutationObserver(ms => { ms.forEach(m => { if (m.type === "characterData") q.push(m.target); else m.addedNodes.forEach(a => q.push(a)); }); if (!pend) { pend = true; requestAnimationFrame(() => { pend = false; const l = q; q = []; l.forEach(x => x.isConnected && scan(x)); }); } });
+    rootEl = rootEl || document.body; scan(rootEl); let q = new Set(), pend = false;
+    const flush = () => { if (!pend) return; pend = false; const l = q; q = new Set(); l.forEach(x => x.isConnected && scan(x)); };
+    const mo = new MutationObserver(ms => { ms.forEach(m => { if (m.type === "characterData") q.add(m.target); else m.addedNodes.forEach(a => q.add(a)); }); if (!pend) { pend = true; requestAnimationFrame(flush); setTimeout(flush, 250); } });
     mo.observe(rootEl, { childList: true, subtree: true, characterData: true }); return mo;
   }
   const png = (name, px) => new Promise((res, rej) => { px = px || 128; const im = new Image(); im.onload = () => { const c = document.createElement("canvas"); c.width = c.height = px; c.getContext("2d").drawImage(im, 0, 0, px, px); try { res(c.toDataURL("image/png")); } catch (e) { rej(e); } }; im.onerror = rej; im.src = url(name); });
