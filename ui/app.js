@@ -1962,7 +1962,7 @@ window.addEventListener("message", async e => {
 });
 
 const SOUND_GUARD = `<script>(function(){
-var live=false,ctxs=[],held=new Set(),M=window.HTMLMediaElement&&HTMLMediaElement.prototype,P=M&&M.play,Q=M&&M.pause;
+var live=false,ctxs=new Set(),held=new Set(),M=window.HTMLMediaElement&&HTMLMediaElement.prototype,P=M&&M.play,Q=M&&M.pause;
 var AC=window.AudioContext||window.webkitAudioContext,R=AC&&AC.prototype.resume,S=AC&&AC.prototype.suspend;
 function wake(e){if(live||!e.isTrusted)return;live=true;
  ctxs.forEach(function(c){if(c.__want&&c.state==="suspended")R.call(c).catch(function(){});});
@@ -1971,7 +1971,7 @@ function wake(e){if(live||!e.isTrusted)return;live=true;
 if(AC){
  AC.prototype.resume=function(){this.__want=true;return live?R.call(this):Promise.resolve();};
  AC.prototype.suspend=function(){this.__want=false;return S.call(this);};
- var G=class extends AC{constructor(a){super(a);this.__want=true;ctxs.push(this);if(!live)S.call(this).catch(function(){});}};
+ var G=class extends AC{constructor(a){super(a);var c=this;this.__want=true;ctxs.add(c);c.addEventListener("statechange",function(){if(c.state==="closed")ctxs.delete(c);});if(!live)S.call(c).catch(function(){});}};
  try{window.AudioContext=G;window.webkitAudioContext=G;}catch(x){}}
 if(M){
  M.play=function(){if(live)return P.call(this);held.add(this);return Promise.resolve();};
