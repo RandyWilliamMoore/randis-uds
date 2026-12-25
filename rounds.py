@@ -23,6 +23,7 @@ CATS = [
 ]
 _cache = {}
 _lock = threading.Lock()
+_watch_lock = threading.RLock()
 
 
 def _tabs_dir(root):
@@ -38,12 +39,12 @@ def find_copies(data_dir):
     roots = [os.path.dirname(data_dir)]
     try:
         with open(os.path.join(data_dir, "projects_elsewhere.json"), encoding="utf-8") as f:
-            roots += [p.get("path") for p in json.load(f) if isinstance(p, dict) and p.get("path")]
-    except (OSError, ValueError):
+            roots += [p["path"] for p in json.load(f) if isinstance(p, dict) and p.get("path") and isinstance(p["path"], str)]
+    except (OSError, ValueError, TypeError):
         pass
     extra = []
     try:
-        with open(os.path.join(data_dir, "copy_dirs.txt"), encoding="utf-8") as f:
+        with open(os.path.join(data_dir, "copy_dirs.txt"), encoding="utf-8", errors="replace") as f:
             extra = [l.strip() for l in f if l.strip()]
     except OSError:
         pass
@@ -82,7 +83,8 @@ def _label(root):
     ver = ""
     for v in (os.path.join(root, "VERSION"), os.path.join(root, "app", "VERSION")):
         try:
-            ver = open(v, encoding="utf-8").read().strip()[:20]
+            with open(v, encoding="utf-8", errors="replace") as f:
+                ver = f.read().strip()[:20]
             break
         except OSError:
             pass
@@ -146,7 +148,7 @@ def scan_bots(copy):
         return []
     return [{"name": str(b.get("name") or ""), "label": _clip(b.get("label") or b.get("name"), 60), "job": _clip(b.get("job"), 220),
              "kind": str(b.get("kind") or ""), "status": str(b.get("status") or ""), "copy": copy["label"]}
-            for b in reg.get("bots", []) if isinstance(b, dict) and b.get("name")]
+            for b in (reg.get("bots") if isinstance(reg, dict) and isinstance(reg.get("bots"), list) else []) if isinstance(b, dict) and b.get("name")]
 
 
 def survey(data_dir):
@@ -162,7 +164,10 @@ def survey(data_dir):
             d = os.path.join(c["tabs_dir"], nm)
             if nm in SKIP_TABS or not os.path.isdir(d):
                 continue
-            t = scan_tab(c["label"], d)
+            try:
+                t = scan_tab(c["label"], d)
+            except (AttributeError, KeyError, OSError, TypeError, ValueError):
+                t = None
             if not t:
                 continue
             n += 1
@@ -232,7 +237,10 @@ def make_rounds(data_dir, by="you"):
         d = _dir(data_dir)
         old = _read(os.path.join(d, "latest.json"), None)
         new = survey(data_dir)
-        ev = _diff(old, new)
+        try:
+            ev = _diff(old, new)
+        except (AttributeError, KeyError, TypeError):
+            ev = _diff(None, new)
         for e in ev:
             e["by"] = by
         tmp = os.path.join(d, "latest.json.tmp")
@@ -262,12 +270,14 @@ def _trim(path, keep):
 def events(data_dir, last=200):
     out = []
     try:
-        with open(os.path.join(_dir(data_dir), "events.jsonl"), encoding="utf-8") as f:
+        with open(os.path.join(_dir(data_dir), "events.jsonl"), encoding="utf-8", errors="replace") as f:
             for ln in f.readlines()[-last:]:
                 try:
-                    out.append(json.loads(ln))
+                    e = json.loads(ln)
                 except ValueError:
-                    pass
+                    continue
+                if isinstance(e, dict):
+                    out.append(e)
     except OSError:
         pass
     return out
@@ -278,21 +288,39 @@ def state(data_dir):
     return {"latest": _read(os.path.join(d, "latest.json"), None), "events": events(data_dir), "watch": watch_settings(data_dir)}
 
 
+def _whole(v, default):
+    try:
+        return int(v or default)
+    except (OverflowError, TypeError, ValueError):
+        return default
+
+
 def watch_settings(data_dir):
-    w = _read(os.path.join(_dir(data_dir), "watch.json"), {})
-    return {"on": w.get("on") is True, "minutes": int(min(max(int(w.get("minutes") or 30), 5), 1440)),
-            "last": int(w.get("last") or 0), "last_found": int(w.get("last_found") or 0), "error": str(w.get("error") or "")}
+    with _watch_lock:
+        w = _read(os.path.join(_dir(data_dir), "watch.json"), {})
+    w = w if isinstance(w, dict) else {}
+    return {"on": w.get("on") is True, "minutes": min(max(_whole(w.get("minutes"), 30), 5), 1440),
+            "last": _whole(w.get("last"), 0), "last_found": _whole(w.get("last_found"), 0), "error": str(w.get("error") or "")}
+
+
+def _update_watch(data_dir, **kw):
+    with _watch_lock:
+        w = watch_settings(data_dir)
+        w.update(kw)
+        path = os.path.join(_dir(data_dir), "watch.json")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(w, f)
+        os.replace(path + ".tmp", path)
+        return w
 
 
 def set_watch(data_dir, on=None, minutes=None):
-    w = watch_settings(data_dir)
+    kw = {}
     if on is not None:
-        w["on"] = bool(on)
+        kw["on"] = bool(on)
     if minutes is not None:
-        w["minutes"] = int(min(max(int(minutes), 5), 1440))
-    with open(os.path.join(_dir(data_dir), "watch.json"), "w", encoding="utf-8") as f:
-        json.dump(w, f)
-    return w
+        kw["minutes"] = int(min(max(int(minutes), 5), 1440))
+    return _update_watch(data_dir, **kw)
 
 
 class Watcher:
@@ -320,21 +348,11 @@ class Watcher:
                     continue
                 r = make_rounds(dd, by="Watch bot")
                 news = [e for e in r["new"] if e["kind"] != "first"]
-                w2 = watch_settings(dd)
-                w2.update(last=int(time.time()), error="")
-                if news:
-                    w2["last_found"] = int(time.time())
-                with open(os.path.join(_dir(dd), "watch.json"), "w", encoding="utf-8") as f:
-                    json.dump(w2, f)
+                _update_watch(dd, last=int(time.time()), error="", **({"last_found": int(time.time())} if news else {}))
                 if news and self._report:
                     self._report(news)
             except Exception as e:
                 try:
-                    dd = self._dd()
-                    w2 = watch_settings(dd)
-                    w2["error"] = str(e)[:300]
-                    w2["last"] = int(time.time())
-                    with open(os.path.join(_dir(dd), "watch.json"), "w", encoding="utf-8") as f:
-                        json.dump(w2, f)
+                    _update_watch(self._dd(), error=str(e)[:300], last=int(time.time()))
                 except Exception:
                     pass

@@ -33,7 +33,7 @@ def app_numbers(data_dir: str, tabs_api) -> dict:
         pass
     hist = 0
     try:
-        with open(os.path.join(data_dir, "history.md"), encoding="utf-8") as f:
+        with open(os.path.join(data_dir, "history.md"), encoding="utf-8", errors="replace") as f:
             hist = sum(1 for line in f if line.strip())
     except OSError:
         pass

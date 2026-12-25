@@ -26,47 +26,92 @@ def _day():
 
 
 def _append(path, entries):
+    data = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries).encode("utf-8", "replace")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        for e in entries:
-            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    with open(path, "a+b") as f:
+        if f.seek(0, os.SEEK_END):
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                data = b"\n" + data
+        f.write(data)
+
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write(path, data, **kw):
+    with open(path + ".tmp", "w", encoding="utf-8", errors="replace") as f:
+        json.dump(data, f, **kw)
+    for _ in range(20):
+        try:
+            os.replace(path + ".tmp", path)
+            return
+        except PermissionError:
+            time.sleep(0.02)
+    os.replace(path + ".tmp", path)
+
+
+def _on_disk(data_dir, kind, chat_id, index):
+    taken = {e.get("folder") for e in index.values() if isinstance(e, dict)}
+    tail = "__" + _slug(chat_id, 24)
+    try:
+        names = sorted(os.listdir(os.path.join(root(data_dir), kind)))
+    except OSError:
+        return None
+    return next((f"{kind}/{n}" for n in names if n.endswith(tail) and f"{kind}/{n}" not in taken), None)
 
 
 def _folder(data_dir, kind, chat_id, title, write=False):
     index_path = os.path.join(root(data_dir), "index.json")
-    try:
-        with open(index_path, encoding="utf-8") as f:
-            index = json.load(f)
-    except (OSError, ValueError):
-        index = {}
+    index = _read(index_path)
     key = f"{kind}/{chat_id}"
     entry = index.get(key)
-    if not entry:
-        entry = {"folder": f"{kind}/{_slug(title)}__{_slug(chat_id, 24)}", "first": time.time()}
+    if not isinstance(entry, dict) or not isinstance(entry.get("folder"), str):
+        entry = {"folder": _on_disk(data_dir, kind, chat_id, index) or f"{kind}/{_slug(title)}__{_slug(chat_id, 24)}", "first": time.time()}
     folder = os.path.join(root(data_dir), *entry["folder"].split("/"))
     if not write:
         return folder
     entry.update(title=str(title or "")[:120], last=time.time())
     index[key] = entry
     os.makedirs(root(data_dir), exist_ok=True)
-    with open(index_path + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(index, f, ensure_ascii=False, indent=1)
-    os.replace(index_path + ".tmp", index_path)
+    _write(index_path, index, ensure_ascii=False, indent=1)
     return folder
 
 
 def _hash(m):
     return hashlib.sha1(json.dumps([m.get("role"), m.get("content"), m.get("error"), m.get("version")],
-                                   ensure_ascii=False).encode("utf-8")).hexdigest()
+                                   ensure_ascii=False).encode("utf-8", "replace")).hexdigest()
+
+
+def _recount(folder):
+    seen = {}
+    try:
+        names = [n for n in os.listdir(folder) if n.endswith(".jsonl")]
+    except OSError:
+        return seen
+    for n in names:
+        with open(os.path.join(folder, n), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict):
+                    h = _hash(e)
+                    seen[h] = seen.get(h, 0) + 1
+    return seen
 
 
 def _counts(folder):
     if folder not in _seen:
-        try:
-            with open(os.path.join(folder, "seen.json"), encoding="utf-8") as f:
-                _seen[folder] = json.load(f)
-        except (OSError, ValueError):
-            _seen[folder] = {}
+        seen = _read(os.path.join(folder, "seen.json"))
+        _seen[folder] = {k: v for k, v in seen.items() if isinstance(v, int)} or _recount(folder)
     return _seen[folder]
 
 
@@ -76,7 +121,7 @@ def record(data_dir, kind, chat_id, title, messages, extra=None):
     try:
         with _lock:
             folder = _folder(data_dir, kind, chat_id, title) if kind != "duck" else os.path.join(root(data_dir), "duck")
-            seen = _counts(folder)
+            seen = dict(_counts(folder))
             now, here, new = time.time(), {}, []
             for m in messages:
                 if not isinstance(m, dict) or m.get("pending") or not (m.get("content") or m.get("error")):
@@ -97,8 +142,8 @@ def record(data_dir, kind, chat_id, title, messages, extra=None):
                 if kind != "duck":
                     _folder(data_dir, kind, chat_id, title, write=True)
                 _append(os.path.join(folder, _day() + ".jsonl"), new)
-                with open(os.path.join(folder, "seen.json"), "w", encoding="utf-8") as f:
-                    json.dump(seen, f)
+                _seen[folder] = seen
+                _write(os.path.join(folder, "seen.json"), seen)
             return len(new)
     except (OSError, ValueError, TypeError):
         return 0

@@ -22,6 +22,7 @@ while everything is paused. Bots stop when Randis UDS closes.
 """
 from __future__ import annotations
 
+import base64
 import ctypes
 import glob
 import json
@@ -29,11 +30,18 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import zlib
 from datetime import datetime, timedelta
 
 import ccode
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_PARALLEL = 2
@@ -68,10 +76,62 @@ def now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+class _Locked:
+    def __init__(self):
+        self._t, self._n, self._fd = threading.RLock(), 0, None
+
+    def __enter__(self):
+        self._t.acquire()
+        try:
+            if not self._n:
+                os.makedirs(home(), exist_ok=True)
+                fd, end = os.open(p(".lock"), os.O_RDWR | os.O_CREAT), time.time() + 120
+                while True:
+                    try:
+                        if WIN:
+                            os.lseek(fd, 1 << 30, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        else:
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError:
+                        if time.time() > end:
+                            os.close(fd)
+                            raise TimeoutError("The bots' files are busy. Try again in a moment.")
+                        time.sleep(0.005)
+                self._fd = fd
+            self._n += 1
+        except BaseException:
+            self._t.release()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self._n -= 1
+            if not self._n:
+                fd, self._fd = self._fd, None
+                try:
+                    if WIN:
+                        os.lseek(fd, 1 << 30, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                finally:
+                    os.close(fd)
+        finally:
+            self._t.release()
+
+
+_files = _Locked()
+
+
+def _plain(text) -> str:
+    return str(text or "").encode("utf-8", "replace").decode("utf-8")
+
+
 def _write_json(path: str, data) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(tmp, "w", encoding="utf-8", errors="replace") as f:
         json.dump(data, f, indent=1, ensure_ascii=False)
     for _ in range(40):
         try:
@@ -82,32 +142,62 @@ def _write_json(path: str, data) -> None:
     os.replace(tmp, path)
 
 
-def _read_json(path: str, default):
+def _read_json(path: str, default, must: bool = False):
+    for i in range(20):
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            break
+        except PermissionError:
+            if i == 19:
+                if must:
+                    raise
+                return default
+            time.sleep(0.05)
+        except OSError:
+            return default
     try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return default
+        data = json.loads(raw.decode("utf-8"))
+        if default is None or isinstance(data, type(default)):
+            return data
+    except ValueError:
+        pass
+    keep = f"{path}.damaged-{zlib.crc32(raw):08x}"
+    try:
+        if raw.strip() and not os.path.exists(keep):
+            with open(keep, "wb") as f:
+                f.write(raw)
+    except OSError:
+        if must:
+            raise
+    return default
 
 
 def _jsonl(path: str) -> list[dict]:
     rows = []
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 try:
-                    rows.append(json.loads(line))
+                    row = json.loads(line)
                 except ValueError:
-                    pass
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
     except OSError:
         pass
     return rows
 
 
 def _append(path: str, row: dict) -> dict:
+    line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8", "replace")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with _files, open(path, "a+b") as f:
+        if f.seek(0, os.SEEK_END):
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                line = b"\n" + line
+        f.write(line)
     return row
 
 
@@ -122,9 +212,16 @@ def _ensure_ids(reg: dict) -> bool:
 
 
 def load_registry() -> dict:
-    reg = _read_json(p("registry.json"), {"bots": []})
+    reg = _shaped(_read_json(p("registry.json"), {"bots": []}, must=True))
     if _ensure_ids(reg):
-        save_registry(reg)
+        with _files:
+            reg = _shaped(_read_json(p("registry.json"), {"bots": []}, must=True))
+            save_registry(reg)
+    return reg
+
+
+def _shaped(reg: dict) -> dict:
+    reg["bots"] = [b for b in (reg.get("bots") if isinstance(reg.get("bots"), list) else []) if isinstance(b, dict) and b.get("name")]
     return reg
 
 
@@ -141,12 +238,13 @@ def bot(name: str) -> dict:
 
 
 def _edit_bot(name: str, fn) -> dict:
-    reg = load_registry()
-    for b in reg["bots"]:
-        if b["name"] == name:
-            fn(b)
-            save_registry(reg)
-            return b
+    with _files:
+        reg = load_registry()
+        for b in reg["bots"]:
+            if b["name"] == name:
+                fn(b)
+                save_registry(reg)
+                return b
     raise KeyError(f"There's no bot named {name}.")
 
 
@@ -163,11 +261,8 @@ def read_state(name: str) -> dict:
     return _read_json(p("state", f"{name}.json"), {})
 
 
-_state_lock = threading.Lock()
-
-
 def write_state(name: str, **kw) -> dict:
-    with _state_lock:
+    with _files:
         st = read_state(name)
         st.update(kw)
         _write_json(p("state", f"{name}.json"), st)
@@ -197,6 +292,40 @@ def pid_alive(pid) -> bool:
         return True
 
 
+def _born(pid) -> float | None:
+    try:
+        if WIN:
+            k = ctypes.windll.kernel32
+            h = k.OpenProcess(0x1000, False, int(pid))
+            if not h:
+                return None
+            t = [ctypes.c_ulonglong() for _ in range(4)]
+            ok = k.GetProcessTimes(h, *(ctypes.byref(x) for x in t))
+            k.CloseHandle(h)
+            return t[0].value / 1e7 - 11644473600 if ok and t[0].value else None
+        with open(f"/proc/{int(pid)}/stat") as f:
+            ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open("/proc/stat") as f:
+            boot = next(int(x.split()[1]) for x in f if x.startswith("btime"))
+        return boot + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def _same_program(pid, noted) -> bool:
+    if isinstance(noted, str):
+        try:
+            noted = datetime.strptime(noted, "%Y-%m-%d %H:%M:%S").timestamp() + 1
+        except ValueError:
+            noted = None
+    born = _born(pid) if noted else None
+    return born is None or born <= noted + 5
+
+
+def _bot_alive(st: dict) -> bool:
+    return pid_alive(st.get("pid")) and _same_program(st["pid"], st.get("started_t") or st.get("started"))
+
+
 def kill_tree(pid) -> None:
     if WIN:
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=NO_WINDOW)
@@ -210,12 +339,16 @@ def kill_tree(pid) -> None:
 
 
 def running(name: str) -> bool:
-    return pid_alive(read_state(name).get("pid"))
+    return _bot_alive(read_state(name))
 
 
 def in_run(name: str) -> bool:
     st = read_state(name)
-    return pid_alive(st.get("pid")) and (not st.get("last_end") or str(st.get("last_start", "")) > str(st["last_end"]))
+    if not _bot_alive(st):
+        return False
+    if "in_run" in st:
+        return bool(st["in_run"])
+    return not st.get("last_end") or str(st.get("last_start", "")) > str(st["last_end"])
 
 
 def busy_others(name: str) -> list[str]:
@@ -281,10 +414,14 @@ def free_ram_gb() -> float | None:
 
 
 def paused() -> dict | None:
-    return _read_json(p("PAUSED.json"), None) if os.path.exists(p("PAUSED.json")) else None
+    return (_read_json(p("PAUSED.json"), {}) or {"since": ""}) if os.path.exists(p("PAUSED.json")) else None
 
 
 def why_not(name: str, scheduled: bool = False) -> str | None:
+    return _blocked(name, scheduled) or _no_room(name)
+
+
+def _blocked(name: str, scheduled: bool = False) -> str | None:
     b = bot(name)
     if not approved(b):
         return "it's retired" if b.get("status") == "retired" else "it has no yes from you"
@@ -296,6 +433,10 @@ def why_not(name: str, scheduled: bool = False) -> str | None:
         return "it's already running"
     if not ccode.command():
         return "Claude Code isn't installed on this computer"
+    return None
+
+
+def _no_room(name: str) -> str | None:
     busy = busy_others(name)
     if len(busy) >= MAX_PARALLEL:
         return f"{MAX_PARALLEL} bots are already running ({', '.join(busy)})"
@@ -365,9 +506,10 @@ def locked_patterns() -> list[str]:
 
 def set_locked(text: str) -> list[str]:
     pats = [x.strip() for x in str(text or "").splitlines() if x.strip()][:200]
-    st = _read_json(p("settings.json"), {})
-    st["locked"] = pats
-    _write_json(p("settings.json"), st)
+    with _files:
+        st = _read_json(p("settings.json"), {})
+        st["locked"] = pats
+        _write_json(p("settings.json"), st)
     post("you", "perms", f"locked files list: {len(pats)} entr{'y' if len(pats) == 1 else 'ies'}")
     return pats
 
@@ -431,7 +573,7 @@ def rules_text() -> str:
 def set_rules(text: str) -> str:
     text = str(text or "")[:50_000]
     os.makedirs(home(), exist_ok=True)
-    with open(p("bot_rules.md"), "w", encoding="utf-8") as f:
+    with open(p("bot_rules.md"), "w", encoding="utf-8", errors="replace") as f:
         f.write(text)
     post("you", "rule", "the rules every bot reads were changed")
     return text
@@ -442,8 +584,9 @@ def add_rule(text: str, from_bot: str = "") -> str:
     if len(text) < 4:
         raise ValueError("Write the rule first.")
     line = f"- {text}" + (f" (learned from {from_bot}, {datetime.now():%m/%d/%Y})" if from_bot else "")
-    old = rules_text().rstrip("\n")
-    set_rules((old + "\n" if old else "") + line + "\n")
+    with _files:
+        old = rules_text().rstrip("\n")
+        set_rules((old + "\n" if old else "") + line + "\n")
     return line
 
 
@@ -468,9 +611,10 @@ def set_duties(name: str, kind: str, text: str) -> dict:
     if kind not in DUTY_KINDS:
         raise ValueError("Duties are general or special.")
     bot(name)
-    card = _card(name)
-    card.setdefault("duties", {})[kind] = str(text or "").strip()[:20000]
-    _save_card(name, card)
+    with _files:
+        card = _card(name)
+        card.setdefault("duties", {})[kind] = str(text or "").strip()[:20000]
+        _save_card(name, card)
     return duties(name)
 
 
@@ -489,30 +633,36 @@ def card_tab_add(name: str, title: str) -> dict:
     title = " ".join(str(title or "").split())[:40]
     if not title:
         raise ValueError("Give the new tab a name.")
-    tabs = card_tabs(name)
-    if title.lower() in CARD_TAB_NAMES or any(t["title"].lower() == title.lower() for t in tabs):
-        raise ValueError(f"This card already has a tab called {title}.")
-    tab = {"id": f"t{int(time.time() * 1000)}", "title": title, "text": ""}
-    card = _card(name)
-    card["tabs"] = tabs + [tab]
-    _save_card(name, card)
+    with _files:
+        card = _card(name)
+        tabs = card.get("tabs", [])
+        if title.lower() in CARD_TAB_NAMES or any(t["title"].lower() == title.lower() for t in tabs):
+            raise ValueError(f"This card already has a tab called {title}.")
+        n = int(time.time() * 1000)
+        while any(t["id"] == f"t{n}" for t in tabs):
+            n += 1
+        tab = {"id": f"t{n}", "title": title, "text": ""}
+        card["tabs"] = tabs + [tab]
+        _save_card(name, card)
     return tab
 
 
 def card_tab_save(name: str, tab_id: str, text: str) -> dict:
-    card = _card(name)
-    for t in card.get("tabs", []):
-        if t["id"] == tab_id:
-            t["text"] = str(text or "")[:200_000]
-            _save_card(name, card)
-            return t
+    with _files:
+        card = _card(name)
+        for t in card.get("tabs", []):
+            if t["id"] == tab_id:
+                t["text"] = str(text or "")[:200_000]
+                _save_card(name, card)
+                return t
     raise KeyError("That tab isn't there any more.")
 
 
 def card_tab_remove(name: str, tab_id: str) -> list[dict]:
-    card = _card(name)
-    card["tabs"] = [t for t in card.get("tabs", []) if t["id"] != tab_id]
-    _save_card(name, card)
+    with _files:
+        card = _card(name)
+        card["tabs"] = [t for t in card.get("tabs", []) if t["id"] != tab_id]
+        _save_card(name, card)
     return card["tabs"]
 
 
@@ -554,13 +704,13 @@ def read_claude_output(stdout: str) -> tuple[str, dict]:
     t = {"in": u.get("input_tokens") or 0, "out": u.get("output_tokens") or 0,
          "cache_write": u.get("cache_creation_input_tokens") or 0, "cache_read": u.get("cache_read_input_tokens") or 0,
          "cost_usd": d.get("total_cost_usd") or 0}
-    return str(d.get("result") or ""), t
+    return _plain(d.get("result")), t
 
 
 def _count_tokens(name: str, toks: dict) -> None:
     if not toks:
         return
-    with _state_lock:
+    with _files:
         st = read_state(name)
         tot = dict(st.get("tokens") or {})
         for k in (*TOKEN_KEYS, "cost_usd"):
@@ -586,28 +736,25 @@ def usage(name: str | None = None, days: int = 14) -> dict:
     return {"days": [{"day": d, "tokens": t} for d, t in per.items()], "calls": calls, "cost_usd": round(cost, 4)}
 
 
-_procs_lock = threading.Lock()
-
-
 def _procs() -> dict:
     return _read_json(p("procs.json"), {})
 
 
 def _save_procs(d: dict) -> None:
     cut = time.time() - PROC_KEEP_DAYS * 86400
-    _write_json(p("procs.json"), {k: v for k, v in d.items() if not v.get("ended_t") or v["ended_t"] > cut})
+    _write_json(p("procs.json"), {k: v for k, v in d.items() if isinstance(v, dict) and (not v.get("ended_t") or v["ended_t"] > cut)})
 
 
 def proc_add(pid: int, name: str, lbl: str, kind: str) -> None:
     b = next((x for x in load_registry()["bots"] if x["name"] == name), {})
-    with _procs_lock:
+    with _files:
         d = _procs()
         d[str(pid)] = {"pid": pid, "bot": name, "id": b.get("id"), "label": lbl, "kind": kind, "started": now(), "started_t": time.time()}
         _save_procs(d)
 
 
 def proc_end(pid: int) -> None:
-    with _procs_lock:
+    with _files:
         d = _procs()
         if str(pid) in d and not d[str(pid)].get("ended"):
             d[str(pid)].update(ended=now(), ended_t=time.time())
@@ -618,15 +765,23 @@ def system_procs() -> list[dict]:
     if os.environ.get("UDS_BOTS_FAKE_PROCS"):
         return json.loads(os.environ["UDS_BOTS_FAKE_PROCS"])
     if WIN:
-        ps = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress"
+        ps = ("Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2} {3}' -f $_.ProcessId, $_.ParentProcessId, "
+              "[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('' + $_.Name)), "
+              "[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('' + $_.CommandLine)) }")
         try:
             r = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, encoding="utf-8",
                                errors="replace", timeout=60, creationflags=NO_WINDOW)
-            rows = json.loads(r.stdout or "[]")
-        except (OSError, ValueError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired):
             return []
-        rows = rows if isinstance(rows, list) else [rows]
-        return [{"pid": x["ProcessId"], "ppid": x["ParentProcessId"], "name": x["Name"], "cmd": x.get("CommandLine") or ""} for x in rows]
+        rows = []
+        for line in r.stdout.splitlines():
+            x = line.split(" ")
+            try:
+                name, cmd = (base64.b64decode(v).decode("utf-16-le", "replace") for v in x[2:4])
+                rows.append({"pid": int(x[0]), "ppid": int(x[1]), "name": name, "cmd": cmd})
+            except ValueError:
+                pass
+        return rows
     out = []
     for d in os.listdir("/proc"):
         if not d.isdigit():
@@ -648,7 +803,8 @@ TAG_IN_CMD = re.compile(r"(B\d{3,}) ([A-Za-z0-9_]+): ([^\"\n]{0,120})")
 
 def scan_procs(rows: list[dict] | None = None) -> list[dict]:
     rows = system_procs() if rows is None else rows
-    rec, live = _procs(), {r["pid"]: r for r in rows}
+    live = {r["pid"]: r for r in rows}
+    rec = {k: v for k, v in _procs().items() if int(k) not in live or _same_program(k, v.get("started_t"))}
     reg = {b["name"]: b for b in load_registry()["bots"]}
 
     def own(r):
@@ -710,16 +866,19 @@ def proc_answer(pid: int, keep: bool, why: str = "", by: str = "you") -> dict:
     if not owner:
         raise KeyError(f"No bot program has the number {pid} now.")
     if keep:
-        with _procs_lock:
+        with _files:
             d = _procs()
             x = d.setdefault(str(pid), {"pid": pid, "bot": owner, "id": (hit or {}).get("id"), "label": (hit or {}).get("label", ""),
                                         "kind": "found", "started": now(), "started_t": time.time()})
             x["kept"] = True
             _save_procs(d)
     else:
-        kill_tree(pid)
+        rec = _procs().get(str(pid)) or {}
+        hit = hit or (not rec.get("ended") and pid_alive(pid) and _same_program(pid, rec.get("started_t")))
+        if hit:
+            kill_tree(pid)
         proc_end(pid)
-    text = f"{'Keep' if keep else 'Done with'} program {pid}" + (f": {why}" if why else "") + ("" if keep else " (ended)")
+    text = f"{'Keep' if keep else 'Done with'} program {pid}" + (f": {why}" if why else "") + ("" if keep else " (ended)" if hit else " (it had already ended)")
     row = _append(p("chats", f"{owner}.procs.jsonl"), {"ts": now(), "who": by, "text": text, "pid": pid, "answer": "keep" if keep else "done"})
     post(by, "leftover", f"{owner}: {text}")
     return row
@@ -765,7 +924,7 @@ def clean_env(b: dict | None = None, task: str = "") -> dict:
 def workspace(b: dict) -> str:
     d = os.path.join(workspaces(), b["name"])
     os.makedirs(d, exist_ok=True)
-    with open(os.path.join(d, "CLAUDE.md"), "w", encoding="utf-8") as f:
+    with open(os.path.join(d, "CLAUDE.md"), "w", encoding="utf-8", errors="replace") as f:
         f.write(f"# Bot: {b['name']} ({b.get('id')})\n\nYou are a small background bot inside Randis UDS, added by its user.\n"
                 f"Your one job: {b['job']}\n\nYour permissions (the user sets them on your card's Perms tab): {perms_summary(b)}.\n"
                 "Do only that job, and stay in your own folder unless the user says otherwise. If something you need isn't "
@@ -801,22 +960,46 @@ def claude_cmd(b: dict, task: str = "run") -> list[str]:
     return cmd
 
 
+def _talk(cmd: list, prompt: str, cwd: str, env: dict, timeout: int, started=None) -> tuple[int, str, str, int]:
+    with tempfile.TemporaryFile() as fin, tempfile.TemporaryFile() as fout, tempfile.TemporaryFile() as ferr:
+        fin.write(prompt.encode("utf-8", "replace"))
+        fin.seek(0)
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=fin, stdout=fout, stderr=ferr, creationflags=NO_WINDOW)
+        late = ""
+        try:
+            if started:
+                started(proc.pid)
+            code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            code, late = -1, f"timed out after {timeout} s\n"
+        finally:
+            if proc.poll() is None:
+                kill_tree(proc.pid)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        said = []
+        for f in (fout, ferr):
+            f.seek(0)
+            said.append(f.read().decode("utf-8", "replace").replace("\r\n", "\n"))
+    return code, said[0], late + said[1], proc.pid
+
+
 def _claude(b: dict, prompt: str, task: str, timeout: int) -> tuple[int, str, str, dict]:
-    proc = subprocess.Popen(claude_cmd(b, task), cwd=workspace(b), env=clean_env(b, task), stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-                            creationflags=NO_WINDOW)
-    proc_add(proc.pid, b["name"], label(b, task), "claude")
+    pids = []
+
+    def started(pid):
+        pids.append(pid)
+        proc_add(pid, b["name"], label(b, task), "claude")
+
     try:
-        out, err = proc.communicate(input=prompt, timeout=timeout)
-        code = proc.returncode
-    except subprocess.TimeoutExpired:
-        kill_tree(proc.pid)
-        out, err = proc.communicate()
-        code, err = -1, f"timed out after {timeout} s\n{err or ''}"
+        code, out, err, _pid = _talk(claude_cmd(b, task), prompt, workspace(b), clean_env(b, task), timeout, started)
     except OSError as e:
         return -1, "", f"Claude Code didn't start: {e}", {}
     finally:
-        proc_end(proc.pid)
+        for pid in pids:
+            proc_end(pid)
     answer, toks = read_claude_output(out or "")
     return code, answer, err or "", toks
 
@@ -844,17 +1027,18 @@ def run_once(name: str) -> dict:
     out = answer + (("\n[stderr]\n" + err) if err.strip() else "")
     if changed:
         out += "\n[lock] locked files changed during this run (reported, not put back): " + ", ".join(changed)
-    with open(log, "w", encoding="utf-8") as f:
+    with open(log, "w", encoding="utf-8", errors="replace") as f:
         f.write(out)
     lines = [x.strip() for x in answer.splitlines() if x.strip() and not re.match(r"\s*(KEEP|DONE)\s+\d+", x)]
     if code != 0 and not lines:
         lines = [x.strip() for x in err.splitlines() if x.strip()]
     summary = (lines[-1] if lines else "(no answer)")[:300]
     secs = round(time.time() - t0, 1)
-    st = read_state(name)
-    write_state(name, last_end=now(), last_exit=code, last_summary=summary, last_answer=answer.strip()[:4000],
-                runs=st.get("runs", 0) + 1, fails=st.get("fails", 0) + (code != 0), last_seconds=secs,
-                seconds=round(st.get("seconds", 0) + secs, 1))
+    with _files:
+        st = read_state(name)
+        write_state(name, last_end=now(), last_exit=code, last_summary=summary, last_answer=answer.strip()[:4000],
+                    runs=st.get("runs", 0) + 1, fails=st.get("fails", 0) + (code != 0), last_seconds=secs,
+                    seconds=round(st.get("seconds", 0) + secs, 1))
     _count_tokens(name, toks)
     _take_answers(name, answer)
     post(name, "result" if code == 0 else "failure", summary,
@@ -862,65 +1046,92 @@ def run_once(name: str) -> dict:
     return {"exit": code, "summary": summary, "seconds": secs}
 
 
+def _take_turn(name: str) -> str | None:
+    with _files:
+        reason = why_not(name, scheduled=True)
+        if not reason:
+            write_state(name, in_run=True)
+        return reason
+
+
 def _loop(name: str, once: bool) -> None:
-    write_state(name, pid=os.getpid(), mode="once" if once else "schedule", started=now())
+    write_state(name, pid=os.getpid(), started=now(), started_t=time.time())
     stop = p("state", f"{name}.stop")
     first = True
     try:
         while True:
-            reason = None if first else why_not(name, scheduled=True)
+            if first and read_state(name).get("in_run"):
+                reason = None
+            else:
+                reason = _take_turn(name)
+                while first and reason and not _blocked(name, scheduled=True):
+                    if os.path.exists(stop):
+                        return
+                    time.sleep(2)
+                    reason = _take_turn(name)
             if reason:
                 post(name, "skipped", f"run skipped: {reason}")
             else:
-                run_once(name)
+                try:
+                    run_once(name)
+                except Exception as e:
+                    post(name, "failure", f"the run broke off: {type(e).__name__}: {e}")
+                finally:
+                    write_state(name, in_run=False)
             first = False
-            every = (bot(name).get("trigger") or {}).get("every_min")
-            if once or not every:
-                break
-            end = time.time() + 60 * every
-            write_state(name, next_due=datetime.fromtimestamp(end).strftime("%Y-%m-%d %H:%M:%S"))
-            while time.time() < end:
+            with _files:
+                every = (bot(name).get("trigger") or {}).get("every_min")
+                once = once and not read_state(name).get("wanted")
+                if once or not every:
+                    write_state(name, pid=None, next_due=None)
+                    break
+                end = time.time() + 60 * every
+                write_state(name, next_due=datetime.fromtimestamp(end).strftime("%Y-%m-%d %H:%M:%S"))
+            while True:
                 if os.path.exists(stop):
                     return
+                if time.time() >= end:
+                    break
                 time.sleep(2)
     finally:
-        if os.path.exists(stop):
-            os.remove(stop)
-        write_state(name, pid=None, next_due=None)
+        with _files:
+            if read_state(name).get("pid") == os.getpid():
+                if os.path.exists(stop):
+                    os.remove(stop)
+                write_state(name, pid=None, next_due=None, in_run=False)
         proc_end(os.getpid())
 
 
 def launch(name: str, once: bool = True) -> dict:
-    reason = why_not(name)
-    if reason:
-        post("bots", "refused", f"{name} didn't start: {reason}")
-        return {"started": False, "reason": reason}
-    if os.path.exists(p("state", f"{name}.stop")):
-        os.remove(p("state", f"{name}.stop"))
-    b = bot(name)
-    task = "one run" if once else "on its schedule"
-    kw = {"creationflags": DETACHED | NO_WINDOW} if WIN else {"start_new_session": True}
-    proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_exec", name, "once" if once else "schedule", label(b, task)],
-                            cwd=HERE, env=clean_env(b, task), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            stdin=subprocess.DEVNULL, **kw)
-    proc_add(proc.pid, name, label(b, task), "loop")
-    write_state(name, pid=proc.pid, mode="once" if once else "schedule", started=now(), wanted=not once)
-    post("bots", "started", f"{name} started ({'one run' if once else 'on its schedule'})")
+    with _files:
+        full = _no_room(name)
+        reason = _blocked(name) or (full if once else None)
+        if reason:
+            post("bots", "refused", f"{name} didn't start: {reason}")
+            return {"started": False, "reason": reason}
+        if os.path.exists(p("state", f"{name}.stop")):
+            os.remove(p("state", f"{name}.stop"))
+        b = bot(name)
+        task = "one run" if once else "on its schedule"
+        kw = {"creationflags": DETACHED | NO_WINDOW} if WIN else {"start_new_session": True}
+        proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_exec", name, "once" if once else "schedule", label(b, task)],
+                                cwd=HERE, env=clean_env(b, task), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, **kw)
+        proc_add(proc.pid, name, label(b, task), "loop")
+        write_state(name, pid=proc.pid, mode="once" if once else "schedule", started=now(), started_t=time.time(),
+                    wanted=not once, in_run=not full)
+        post("bots", "started", f"{name} started ({'one run' if once else 'on its schedule'})")
     return {"started": True, "pid": proc.pid}
 
 
 def halt(name: str, why: str = "", keep_wanted: bool = False) -> dict:
-    st = read_state(name)
-    os.makedirs(p("state"), exist_ok=True)
-    open(p("state", f"{name}.stop"), "w").close()
-    killed = False
-    if pid_alive(st.get("pid")):
-        kill_tree(st["pid"])
-        proc_end(st["pid"])
-        killed = True
-    write_state(name, pid=None, next_due=None, **({} if keep_wanted else {"wanted": False}))
-    if os.path.exists(p("state", f"{name}.stop")):
-        os.remove(p("state", f"{name}.stop"))
+    with _files:
+        st = read_state(name)
+        killed = _bot_alive(st)
+        if killed:
+            kill_tree(st["pid"])
+            proc_end(st["pid"])
+        write_state(name, pid=None, next_due=None, in_run=False, **({} if keep_wanted else {"wanted": False}))
     if killed or why:
         post("bots", "stopped", f"{name} stopped" + (f" ({why})" if why else ""))
     return {"stopped": True, "killed": killed}
@@ -967,12 +1178,24 @@ def set_frequency(name: str, choice) -> dict:
     if every not in EVERY_CHOICES:
         raise ValueError("Pick one of the choices in the list.")
     b = _edit_bot(name, lambda x: x.__setitem__("trigger", {"every_min": every} if every else {}))
-    st = read_state(name)
-    if pid_alive(st.get("pid")) and st.get("mode") == "schedule":
-        halt(name)
+    carry = None
+    with _files:
+        st = read_state(name)
+        if _bot_alive(st) and st.get("mode") == "schedule":
+            halt(name)
+        elif _bot_alive(st) and every and approved(b):
+            write_state(name, wanted=True, mode="schedule")
+            carry = {"started": True, "pid": st["pid"]}
+        elif st.get("wanted"):
+            write_state(name, wanted=False)
     post("you", "schedule", f"{name}: {'every ' + str(every) + ' min' if every else 'only when you click Start now'}")
+    if carry:
+        return carry
     if every and approved(b):
-        return launch(name, once=False)
+        r = launch(name, once=False)
+        if not r["started"] and paused():
+            write_state(name, wanted=True)
+        return r
     return {"started": False, "reason": "it runs when you click Start now"}
 
 
@@ -1066,9 +1289,14 @@ def group_chat(text: str) -> dict:
                   "short plain lines, from your own job's point of view. If it isn't for you, say so in one line.\n"
                   + (f"\nThe chat so far:\n{convo}\n" if convo else "") + f"\nUser: {text}\nYou:")
         t0 = time.time()
+        snap = lock_snapshot(b)
         code, answer, err, toks = _claude(b, prompt, "chat with all bots", 300)
+        changed = lock_check(name, snap)
         _count_tokens(name, toks)
-        return answer.strip() or f"(no answer; exit {code})", round(time.time() - t0, 1)
+        said = answer.strip() or f"(no answer; exit {code})"
+        if changed:
+            said += "\n\n[Locked files changed while I was answering: " + ", ".join(changed) + ". Nothing was put back.]"
+        return said, round(time.time() - t0, 1)
 
     def worker():
         while True:
@@ -1212,6 +1440,11 @@ def add_bot(words: str, reads_dir: str, where: str, scope: dict, every_min=None,
     if not ccode.command():
         raise ValueError("Bots run on Claude Code, which isn't installed on this computer. Install it from claude.com/claude-code, "
                          "sign in once in a terminal, then try again.")
+    with _files:
+        return _add_bot(words, reads_dir, where, scope, every_min, label_, name_, types, yes)
+
+
+def _add_bot(words, reads_dir, where, scope, every_min, label_, name_, types, yes) -> dict:
     reg = load_registry()
     names = {b["name"] for b in reg["bots"]}
     lbl = " ".join(str(label_ or "").split())[:40]
@@ -1248,7 +1481,7 @@ def overview() -> list[dict]:
     out = []
     for b in load_registry()["bots"]:
         st = read_state(b["name"])
-        alive = pid_alive(st.get("pid"))
+        alive = _bot_alive(st)
         out.append({**{k: b.get(k) for k in ("name", "id", "label", "job", "where", "kind", "trigger", "status", "approved", "reads_dir", "scope",
                                              "types", "service")},
                     "writes": "nothing (it reports here)" if not can_change(b) else perms_summary(b),
@@ -1291,7 +1524,7 @@ def _clean_name(s) -> str:
 
 
 def bot_types() -> list[dict]:
-    mine = _read_json(p("types.json"), {}).get("types", [])
+    mine = [t for t in _read_json(p("types.json"), {}).get("types") or [] if isinstance(t, dict) and t.get("id") and t.get("label")]
     return [{"id": i, "label": l, "icon": ic} for i, l, ic in BOT_TYPES] + mine
 
 
@@ -1300,11 +1533,12 @@ def add_type(label_: str) -> list[dict]:
     tid = _clean_name(lbl)
     if len(tid) < 2:
         raise ValueError("Give the type a name (letters and numbers).")
-    if any(t["id"] == tid or t["label"].lower() == lbl.lower() for t in bot_types()):
-        raise ValueError(f"There's already a bot type called {lbl}.")
-    data = _read_json(p("types.json"), {})
-    data.setdefault("types", []).append({"id": tid, "label": lbl, "icon": "robot", "custom": True})
-    _write_json(p("types.json"), data)
+    with _files:
+        if any(t["id"] == tid or t["label"].lower() == lbl.lower() for t in bot_types()):
+            raise ValueError(f"There's already a bot type called {lbl}.")
+        data = _read_json(p("types.json"), {})
+        data.setdefault("types", []).append({"id": tid, "label": lbl, "icon": "robot", "custom": True})
+        _write_json(p("types.json"), data)
     post("you", "type", f"new bot type: {lbl}")
     return bot_types()
 
@@ -1339,6 +1573,11 @@ def open_service(sid: str, words: str) -> dict:
     words = " ".join(str(words or "").split())
     if len(words) < 2:
         raise ValueError("Opening a service needs your yes, in your words.")
+    with _files:
+        return _open_service(sid, words)
+
+
+def _open_service(sid: str, words: str) -> dict:
     s = next((x for x in services() if x["id"] == sid), None)
     if not s:
         raise ValueError(f"There's no service called {sid}.")
@@ -1381,14 +1620,18 @@ def _service_run(t: dict) -> tuple[int, str, str, dict]:
     earlier, toks, code = [], {}, 0
     for i, name in enumerate(seen):
         b = bot(name)
-        with open(os.path.join(workspace(b), "earlier_stages.md"), "w", encoding="utf-8") as f:
+        with open(os.path.join(workspace(b), "earlier_stages.md"), "w", encoding="utf-8", errors="replace") as f:
             f.write("\n\n".join(earlier) or "(you are the first stage)")
         t0 = time.time()
+        snap = lock_snapshot(b)
         code, answer, err, tk = _claude(b, _stage_prompt(b, svc, i, len(seen)), f"{svc['label']} service, stage {i + 1} of {len(seen)}",
                                         b.get("timeout_s", 900))
+        changed = lock_check(name, snap)
         for k in (*TOKEN_KEYS, "cost_usd"):
             toks[k] = toks.get(k, 0) + (tk.get(k) or 0)
         text = answer.strip() if code == 0 else f"(this stage failed, exit {code}) {answer.strip()}\n{err.strip()[-800:]}"
+        if changed:
+            text += "\n\n[lock] locked files changed during this stage (reported, not put back): " + ", ".join(changed)
         earlier.append(f"## Stage {i + 1}: {name} ({time.time() - t0:.0f} s)\n\n{text}")
         if code:
             break
@@ -1422,24 +1665,21 @@ def wizard_ask(msgs: list, form: dict | None = None) -> dict:
     prompt = ("Bot types (id: name):\n" + "\n".join(f"{t['id']}: {t['label']}" for t in types)
               + f"\n\nThe form right now: {json.dumps(form or {})}\n\nThe chat so far (oldest first):\n{talk}\n\nYour JSON reply:")
     os.makedirs(workspaces(), exist_ok=True)
-    try:
-        res = subprocess.run([*cmd, "-p", "--output-format", "text", "--tools", "", "--permission-mode", "dontAsk", "--no-session-persistence",
-                              "--setting-sources", "project", "--strict-mcp-config", "--append-system-prompt", WIZARD_SYSTEM],
-                             input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=workspaces(),
-                             timeout=240, env=clean_env(), creationflags=NO_WINDOW)
-    except subprocess.TimeoutExpired:
+    code, out, err, _pid = _talk([*cmd, "-p", "--output-format", "text", "--tools", "", "--permission-mode", "dontAsk", "--no-session-persistence",
+                                  "--setting-sources", "project", "--strict-mcp-config", "--append-system-prompt", WIZARD_SYSTEM],
+                                 prompt, workspaces(), clean_env(), 240)
+    if code == -1 and err.startswith("timed out"):
         raise ValueError("The wizard took longer than 4 minutes and was stopped. Try again.")
-    out = res.stdout or ""
     a, b = out.find("{"), out.rfind("}")
     try:
         r = json.loads(out[a:b + 1]) if a >= 0 < b else {}
     except ValueError:
         r = {}
     if not isinstance(r, dict) or not r.get("say"):
-        return {"say": out.strip() or f"(The wizard said nothing. {(res.stderr or '').strip()[:200]})", "types": [], "name": "", "job": "",
+        return {"say": out.strip() or f"(The wizard said nothing. {err.strip()[:200]})", "types": [], "name": "", "job": "",
                 "every": None, "step": None}
     every, step = str(r.get("every") or ""), r.get("step")
-    return {"say": str(r["say"]), "types": [t for t in (r.get("types") or []) if t in ids], "name": _clean_name(r.get("name")),
+    return {"say": str(r["say"]), "types": [t for t in (r.get("types") if isinstance(r.get("types"), list) else []) if isinstance(t, str) and t in ids], "name": _clean_name(r.get("name")),
             "job": " ".join(str(r.get("job") or "").split()), "every": every if every in ("", "15", "60", "1440") else None,
             "step": max(1, min(4, int(step))) if isinstance(step, (int, float)) else None}
 
@@ -1480,14 +1720,17 @@ def reply(name: str, text: str, group: bool = False) -> dict:
 
 
 def inbox_watch(name: str, poll_s: float = 3.0) -> None:
-    seen = {m["ts"] + m["text"] for m in inbox(name)}
+    def said():
+        return {where: [m for m in _jsonl(p("chats", f)) if m.get("who") == "you"]
+                for f, where in ((f"{name}.jsonl", "its chat"), ("_all.jsonl", "all bots"))}
+
+    seen = {where: len(rows) for where, rows in said().items()}
     while True:
         time.sleep(poll_s)
-        for m in inbox(name):
-            k = m["ts"] + m["text"]
-            if k not in seen:
-                seen.add(k)
-                print(f"[inbox] {m['ts']} in {m['where']}: " + m["text"].replace("\n", " ")[:400], flush=True)
+        for where, rows in said().items():
+            for m in rows[seen[where]:]:
+                print(f"[inbox] {m.get('ts')} in {where}: " + str(m.get("text")).replace("\n", " ")[:400], flush=True)
+            seen[where] = len(rows)
 
 
 _SCAN = {"t": 0.0, "rows": []}
