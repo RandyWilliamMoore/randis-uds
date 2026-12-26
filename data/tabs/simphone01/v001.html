@@ -46,7 +46,7 @@ button { background:#1d2638; color:var(--fg); border:1px solid var(--line); bord
  <div id="dv-list" class="tip"></div>
  <h3>Network</h3><label>Connection <select id="net"><option value="wifi">Wi-Fi</option><option value="5g">5G</option><option value="4g">4G</option><option value="3g">Slow 3G</option><option value="off">Offline</option></select></label>
  <h3>Battery</h3><label>Level <input type="range" id="bat" min="0" max="100" value="82"> <span id="batv">82%</span></label><label>Charging <input type="checkbox" id="chg"></label>
- <h3>Location</h3><label>Lat <input id="lat" value="37.5485" size="9"></label><label>Lon <input id="lon" value="-121.9886" size="9"></label>
+ <h3>Location</h3><label>Lat <input id="lat" value="39.8285" size="9"></label><label>Lon <input id="lon" value="-98.5806" size="9"></label>
  <h3>Motion</h3><label>Tilt front/back <input type="range" id="beta" min="-90" max="90" value="0"></label><label>Tilt left/right <input type="range" id="gamma" min="-90" max="90" value="0"></label><button id="shake">📳 Shake</button>
  <h3>Test</h3><button id="notif">🔔 Send a notification</button> <button id="reload">↻ Reload app</button>
  <h3>App log <button id="clr" style="float:right;padding:1px 6px">clear</button></h3><div id="log"></div>
@@ -54,7 +54,7 @@ button { background:#1d2638; color:var(--fg); border:1px solid var(--line); bord
 </div></div>
 <script id="shim-src" type="text/plain">
 (function(){ if (window.__simphone) return; window.__simphone = true;
- const P = window.parent, st = {net:"wifi", bat:{level:.82, charging:false}, pos:{latitude:37.5485, longitude:-121.9886, accuracy:12}, touch:true};
+ const P = window.parent, st = {net:"wifi", bat:{level:.82, charging:false}, pos:{latitude:39.8285, longitude:-98.5806, accuracy:12}, touch:true};
  const say = (k, a) => { try { P.postMessage({simphone:"log", k, msg:[...a].map(x => { try { return typeof x === "string" ? x : JSON.stringify(x); } catch (e) { return String(x); } }).join(" ")}, "*"); } catch (e) {} };
  for (const k of ["log", "info", "warn", "error"]) { const o = console[k].bind(console); console[k] = (...a) => { say(k, a); o(...a); }; }
  window.addEventListener("error", e => say("error", [e.message + " (line " + e.lineno + ")"]));
@@ -96,7 +96,7 @@ const BUILTIN = [
  ["Android 6.3\" (punch hole)", 412, 915, 2.625, "hole", 32, "Android-style"], ["Android compact", 360, 800, 3, "hole", 28, "Android-style"], ["Android large", 412, 892, 3.5, "hole", 32, "Android-style"],
  ["Foldable (open)", 673, 841, 2.5, "hole", 32, "Android-style"], ["Tablet 10\"", 800, 1280, 2, "none", 24, "Android-style"], ["Tablet 11\"", 834, 1194, 2, "none", 24, "iOS-style"]];
 let DEVICES = BUILTIN.slice(), CUSTOM = [];
-let S = {dev: 0, land: false, zoom: 80, touch: true, dark: false, net: "wifi", bat: 82, chg: false, lat: "37.5485", lon: "-121.9886", beta: 0, gamma: 0, last: null};
+let S = {dev: 0, land: false, zoom: 80, touch: true, dark: false, net: "wifi", bat: 82, chg: false, lat: "39.8285", lon: "-98.5806", beta: 0, gamma: 0, last: null};
 try { Object.assign(S, JSON.parse(localStorage.getItem("simphone") || "{}")); } catch (e) {}
 const save = () => { try { localStorage.setItem("simphone", JSON.stringify(S)); } catch (e) {} };
 const app = $("#app"), log = (k, m) => { const d = document.createElement("div"); d.className = k === "error" ? "e" : k === "warn" ? "w" : ""; d.textContent = new Date().toLocaleTimeString() + " " + (k === "log" ? "" : k + ": ") + m; $("#log").appendChild(d); $("#log").scrollTop = 1e9; };

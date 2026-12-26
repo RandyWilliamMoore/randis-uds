@@ -270,12 +270,12 @@ const FEEDS = [
 const APP = {
   key: "iot", title: "IoT Command", testSkip: ["feed", "connect", "serialOn", "pollStart", "recStart"],
   defaults: () => ({
-    devices: [mkDev("Temperature sensor", "Kitchen temp", 37.548, -121.988), mkDev("Humidity sensor", "Kitchen humidity", 37.548, -121.988), mkDev("CO2 sensor", "Office CO2", 37.549, -121.986),
-      mkDev("Motion sensor", "Hall motion", 37.5485, -121.987), mkDev("Energy meter", "House power", 37.5482, -121.9875), mkDev("Fan", "Office fan", 37.549, -121.986), mkDev("Smart plug", "Heater plug", 37.548, -121.988)],
+    devices: [mkDev("Temperature sensor", "Kitchen temp", 39.828, -98.580), mkDev("Humidity sensor", "Kitchen humidity", 39.828, -98.580), mkDev("CO2 sensor", "Office CO2", 39.829, -98.578),
+      mkDev("Motion sensor", "Hall motion", 39.8285, -98.579), mkDev("Energy meter", "House power", 39.8282, -98.5795), mkDev("Fan", "Office fan", 39.829, -98.578), mkDev("Smart plug", "Heater plug", 39.828, -98.580)],
     rules: [{ name: "Stuffy office", dev: "", metric: "co2", op: ">", val: 900, forS: 5, act: "set", target: "", set: 1, on: true },
       { name: "Cold kitchen", dev: "", metric: "temp", op: "<", val: 19, forS: 3, act: "alert", target: "", set: 1, on: true }],
     link: { url: "ws://localhost:9001/mqtt", client: "randis-uds-iot", topics: "home/#", user: "" },
-    tick: 1, feedsOut: {}, center: [37.548, -121.988],
+    tick: 1, feedsOut: {}, center: [39.828, -98.580],
     poll: { every: 10 }, ha: { base: "http://homeassistant.local:8123" }, serial: { baud: 9600 }, rec: { every: 5, keep: false }, mb: { gw: "http://127.0.0.1:8830" },
   }),
   rowTemplates: { rules: () => ({ name: "New rule", dev: "", metric: "temp", op: ">", val: 0, forS: 0, act: "alert", target: "", set: 1, on: true }) },

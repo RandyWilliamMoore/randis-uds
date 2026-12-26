@@ -468,7 +468,7 @@ Object.assign(ACT, {
 const APP = {
   key: "diglab", title: "Dig Lab", testSkip: ["dropCurve", "kreset"],
   defaults: () => ({
-    site: { name: "Mill Creek demo site", code: "DEMO-1", project: "Practice dig (made-up data)", pi: "", permit: "", dates: "", notes: "", datumN: 1000, datumE: 1000, datumZ: 100, bearing: 0, lat: 37.548, lon: -121.988 },
+    site: { name: "Mill Creek demo site", code: "DEMO-1", project: "Practice dig (made-up data)", pi: "", permit: "", dates: "", notes: "", datumN: 1000, datumE: 1000, datumZ: 100, bearing: 0, lat: 39.828, lon: -98.580 },
     grid: { n0: 1000, e0: 1000, size: 2, cols: 8, rows: 6 },
     units: [{ e: 1002, n: 1002, status: "open" }, { e: 1004, n: 1002, status: "open" }, { e: 1004, n: 1004, status: "closed" }, { e: 1006, n: 1004, status: "planned" }],
     contexts: [{ no: 1, type: "Layer", unit: "N1002 E1002", desc: "Topsoil, dark, roots", munsell: "10YR 3/2", texture: "Loam", top: 100.0, bot: 99.8 },
@@ -512,8 +512,8 @@ function selftest() {
     const ic = builtinCurve("intcal20"), sc = builtinCurve("shcal20"), mc = builtinCurve("marine20");
     if (!ic || ic.length !== 9501 || ic[0].join() !== "0,199,11" || ic[9500].join() !== "55000,50100,1024") fail.push("intcal20 decode");
     if (!sc || sc.length !== 9501 || sc[0].join() !== "0,174,11" || !mc || mc.length !== 5501 || mc[0].join() !== "0,603,60") fail.push("shcal/marine decode");
-    const g = JSON.parse(geojson()); if (g.features.length !== S.units.length + S.finds.length || Math.abs(g.features.find(f => f.properties.kind === "unit").geometry.coordinates[0][0][1] - 37.548) > 0.001) fail.push("geojson");
-    const [la] = toLatLon(1000, 1111.32, S); if (Math.abs(la - 37.549) > 0.0001) fail.push("toLatLon " + la);
+    const g = JSON.parse(geojson()); if (g.features.length !== S.units.length + S.finds.length || Math.abs(g.features.find(f => f.properties.kind === "unit").geometry.coordinates[0][0][1] - 39.828) > 0.001) fail.push("geojson");
+    const [la] = toLatLon(1000, 1111.32, S); if (Math.abs(la - 39.829) > 0.0001) fail.push("toLatLon " + la);
   } catch (e) { fail.push("exception " + e.message + " " + (e.stack || "").split("\n")[1]); }
   finally { S = keep; }
   return { fail };
